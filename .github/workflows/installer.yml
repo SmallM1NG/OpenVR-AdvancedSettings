@@ -133,10 +133,25 @@ jobs:
         shell: bash
         run: bash .github/scripts/check-package-windows.sh "out/${{ steps.ver.outputs.name }}"
 
-      - name: Build installer
+      - name: Build installer with latest stable Inno Setup 7
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=${{ steps.ver.outputs.version }}" "/DSourceDir=$pwd/out/${{ steps.ver.outputs.name }}" .github/windows.iss
+          $names = gh api --paginate 'repos/jrsoftware/issrc/releases?per_page=100' --jq '.[] | select(.draft == false and .prerelease == false) | .assets[].browser_download_url'
+          if ($LASTEXITCODE) { throw 'Cannot list compiler releases' }
+          $url = $names | Where-Object { $_ -match '/innosetup-7\.\d+\.\d+-x64\.exe$' } | Sort-Object { [version](($_ -split '/')[-1].Split('-')[1]) } -Descending | Select-Object -First 1
+          if (!$url) { throw 'No stable Inno Setup 7 x64 release found' }
+          Write-Host "Compiler: $url"
+          $exe = "$env:RUNNER_TEMP/inno.exe"
+          Invoke-WebRequest $url -OutFile $exe
+          $sig = Get-AuthenticodeSignature $exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Pyrsys B.V.') { throw 'Invalid compiler installer signature' }
+          $dir = "$env:RUNNER_TEMP/Inno7"
+          $p = Start-Process $exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER',("/DIR=`"$dir`"") -Wait -PassThru
+          if ($p.ExitCode) { throw "Compiler setup failed: $($p.ExitCode)" }
+          & "$dir/ISCC.exe" "/DVersion=${{ steps.ver.outputs.version }}" "/DPayload=$pwd/out/${{ steps.ver.outputs.name }}" .github/windows.iss
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ steps.ver.outputs.name }}-installer
