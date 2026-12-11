@@ -1,0 +1,144 @@
+name: Windows installer
+on:
+  push:
+    branches: [windows-installer]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  QT_VERSION: '6.12.0'
+  QT_MODULES: 'qtmultimedia qtwebsockets'
+  VULKAN_SDK_VERSION: '1.4.321.1'
+  CLANG_FORMAT_VERSION: '23.1.4'
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2025-vs2026
+    permissions:
+      contents: read
+      id-token: write # OIDC login to Azure for Artifact Signing
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Read version
+        id: ver
+        shell: bash
+        run: |
+          v=$(sed -nE 's/^ *set\(OVRAS_VERSION ([0-9.]+)\).*/\1/p' CMakeLists.txt | head -1)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "name=AdvancedSettings-$v-windows-x64" >> "$GITHUB_OUTPUT"
+
+      - uses: lukka/get-cmake@v4.5.1
+
+      - uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: x64
+
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@v1.8.1
+        with:
+          vulkan_version: ${{ env.VULKAN_SDK_VERSION }}
+          install_runtime: false
+          cache: true
+          stripdown: true
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4.5.0
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: ${{ env.QT_MODULES }}
+          cache: true
+          # Qt 6.11+ moved the Windows repo to per-compiler folders, which
+          # aqtinstall 3.3.0 (latest release) can't read. Pinned to an
+          # unreleased commit with the fix (PRs #1000, #1048); drop this once
+          # a release after 3.3.0 is out.
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@4c759852b1108cc801d8e24979136b895b5155d4'
+
+      - name: Configure
+        shell: bash
+        run: cmake --preset x64-Release -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR"
+
+      - name: Build
+        run: cmake --build --preset x64-Release
+
+      # The install puts the exe and DLLs in bin/ and Qt's plugins/ and qml/
+      # beside it. Flatten it to the same layout as the local Release/ folder
+      # (plus the MSVC runtime DLLs); qt.conf only exists to point at ../ and
+      # isn't needed once everything sits next to the exe.
+      - name: Install
+        shell: bash
+        run: |
+          cmake --install out/build/x64-Release --prefix out/pkg
+          dest="out/${{ steps.ver.outputs.name }}"
+          mkdir -p "$dest"
+          cp -r out/pkg/bin/. "$dest/"
+          cp -r out/pkg/plugins/. "$dest/"
+          cp -r out/pkg/qml "$dest/"
+          rm "$dest/qt.conf"
+
+      # Sign only AdvancedSettings.exe; every shipped DLL is already signed by
+      # Qt, Valve or Microsoft. An unsigned exe gets blocked by Windows 11
+      # Smart App Control and warned about by SmartScreen. Skipped on pull
+      # requests (fork PRs get no secrets or OIDC token) and until the
+      # AZURE_SIGNING_ACCOUNT variable is set, so builds still work unsigned.
+      - name: Azure login
+        if: github.event_name != 'pull_request' && vars.AZURE_SIGNING_ACCOUNT != ''
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign exe
+        if: github.event_name != 'pull_request' && vars.AZURE_SIGNING_ACCOUNT != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\out\${{ steps.ver.outputs.name }}\AdvancedSettings.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          # Authenticate only through the az CLI session from azure/login
+          # (OIDC), as docs/OIDC.md in the action's repo recommends
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Verify signature
+        if: github.event_name != 'pull_request' && vars.AZURE_SIGNING_ACCOUNT != ''
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature "out/${{ steps.ver.outputs.name }}/AdvancedSettings.exe"
+          "{0}  {1}" -f $sig.Status, $sig.SignerCertificate.Subject
+          if ($sig.Status -ne 'Valid') { Write-Error "AdvancedSettings.exe is not validly signed"; exit 1 }
+
+      # Fails on missing files or on any DLL the package imports that is
+      # neither shipped nor part of Windows. dumpbin comes from msvc-dev-cmd.
+      - name: Check package
+        shell: bash
+        run: bash .github/scripts/check-package-windows.sh "out/${{ steps.ver.outputs.name }}"
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=${{ steps.ver.outputs.version }}" "/DSourceDir=$pwd/out/${{ steps.ver.outputs.name }}" .github/windows.iss
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.ver.outputs.name }}-installer
+          path: .github/Output/*.exe
+          if-no-files-found: error
